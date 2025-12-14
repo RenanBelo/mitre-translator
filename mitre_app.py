@@ -1,170 +1,277 @@
 import streamlit as st
 import requests
-import pandas as pd
 from deep_translator import GoogleTranslator
 
-# Configuração da Página
-st.set_page_config(page_title="MITRE ATT&CK (PT-BR)", layout="wide", page_icon="🛡️")
+# ==============================
+# CONFIGURAÇÃO DA PÁGINA
+# ==============================
+st.set_page_config(
+    page_title="MITRE ATT&CK (PT-BR)",
+    layout="wide",
+    page_icon="🛡️"
+)
 
-
-# --- FUNÇÃO DE TRADUÇÃO ---
+# ==============================
+# FUNÇÃO DE TRADUÇÃO
+# ==============================
 @st.cache_data(show_spinner=False)
-def traduzir_texto(texto):
-    """
-    Traduz do Inglês para Português usando Google Translate.
-    Usa cache para não traduzir a mesma coisa duas vezes.
-    """
+def traduzir_texto(texto: str) -> str:
     if not texto:
         return ""
     try:
-        # O limite do Google é de aprox 5000 caracteres por vez.
-        # Se for muito grande, cortamos (descrições do MITRE costumam ser ok)
-        return GoogleTranslator(source='auto', target='pt').translate(texto[:4500])
-    except Exception as e:
-        return f"[Erro na tradução, exibindo original]: {texto}"
+        translator = GoogleTranslator(source="auto", target="pt")
+        limite = 4500
+        partes = [texto[i:i+limite] for i in range(0, len(texto), limite)]
+        return " ".join(translator.translate(p) for p in partes)
+    except Exception:
+        return texto
 
+# ==============================
+# FUNÇÃO: SUGERIR QUERY (NOVA IDEIA)
+# ==============================
+def sugerir_hunting(data_sources, mitre_id):
+    """
+    Gera templates de queries baseados nas fontes de dados do MITRE.
+    Focado em KQL (Azure Sentinel/Defender) pois é muito usado em mercado enterprise.
+    """
+    dicas = []
+    
+    # Normaliza para minúsculas para facilitar a busca
+    ds_str = " ".join(data_sources).lower()
 
-# --- CARREGAMENTO DE DADOS (Igual ao anterior) ---
+    if "process creation" in ds_str or "command execution" in ds_str:
+        dicas.append({
+            "titulo": "Processos Suspeitos (KQL)",
+            "query": f"""// Procurando execução de processos ligados à técnica {mitre_id}
+DeviceProcessEvents
+| where ProcessCommandLine has_any ("sc stop", "net stop", "taskkill") // Ajuste conforme a técnica
+| project TimeGenerated, DeviceName, FileName, ProcessCommandLine, InitiatingProcessFileName
+| order by TimeGenerated desc"""
+        })
+    
+    if "service" in ds_str:
+        dicas.append({
+            "titulo": "Manipulação de Serviços (KQL)",
+            "query": f"""// Eventos de Parada ou Modificação de Serviço (Event ID 7036, 7040, 7045)
+SecurityEvent
+| where EventID in (7036, 7040, 7045)
+| where Message has "stopped" or Message has "disabled"
+| project TimeGenerated, Computer, EventID, Message
+| order by TimeGenerated desc"""
+        })
+
+    if "registry" in ds_str:
+        dicas.append({
+            "titulo": "Modificação de Registro (KQL)",
+            "query": f"""// Monitoramento de chaves de registro suspeitas
+DeviceRegistryEvents
+| where ActionType == "RegistryValueSet"
+| where RegistryKey has "CurrentVersion\\\\Run" // Exemplo comum
+| project TimeGenerated, DeviceName, RegistryKey, RegistryValueData, InitiatingProcessFileName"""
+        })
+
+    if "network" in ds_str:
+        dicas.append({
+            "titulo": "Tráfego de Rede (KQL)",
+            "query": f"""// Conexões de rede suspeitas
+DeviceNetworkEvents
+| where RemotePort in (445, 3389, 22) // Portas comuns de adm
+| project TimeGenerated, DeviceName, RemoteIP, RemotePort, InitiatingProcessFileName"""
+        })
+
+    if not dicas:
+        dicas.append({
+            "titulo": "Query Genérica (Busca Textual)",
+            "query": f"""search "{mitre_id}"
+| take 100"""
+        })
+        
+    return dicas
+
+# ==============================
+# CARREGAMENTO DOS DADOS MITRE
+# ==============================
 MITRE_URL = "https://raw.githubusercontent.com/mitre/cti/master/enterprise-attack/enterprise-attack.json"
 
-
-@st.cache_data
+@st.cache_data(ttl=3600)
 def carregar_dados_mitre():
     try:
-        response = requests.get(MITRE_URL)
-        if response.status_code != 200:
-            st.error("Erro ao baixar dados do MITRE.")
-            return None
-
-        bundle = response.json()
-        objects = bundle.get("objects", [])
-
-        tecnicas = {}
-        mitigacoes = {}
-        relacionamentos = []
-        taticas = {}
-
-        for obj in objects:
-            tipo_obj = obj.get("type")
-
-            if tipo_obj == "attack-pattern":
-                id_externo = next((ref["external_id"] for ref in obj.get("external_references", []) if
-                                   ref["source_name"] == "mitre-attack"), None)
-                if id_externo and not obj.get("revoked", False):
-                    tecnicas[obj["id"]] = {
-                        "id": obj["id"],
-                        "mitre_id": id_externo,
-                        "nome": obj.get("name"),
-                        "descricao": obj.get("description", ""),
-                        "fases_kill_chain": [fase["phase_name"] for fase in obj.get("kill_chain_phases", [])]
-                    }
-
-            elif tipo_obj == "course-of-action":
-                mitigacoes[obj["id"]] = {
-                    "nome": obj.get("name"),
-                    "descricao": obj.get("description", "")
-                }
-
-            elif tipo_obj == "x-mitre-tactic":
-                taticas[obj["x_mitre_shortname"]] = obj.get("name")
-
-            elif tipo_obj == "relationship":
-                relacionamentos.append(obj)
-
-        mapa_tecnica_mitigacao = {}
-        for rel in relacionamentos:
-            if rel.get("relationship_type") == "mitigates":
-                src = rel.get("source_ref")
-                tgt = rel.get("target_ref")
-                if tgt in tecnicas and src in mitigacoes:
-                    if tgt not in mapa_tecnica_mitigacao:
-                        mapa_tecnica_mitigacao[tgt] = []
-                    mapa_tecnica_mitigacao[tgt].append(mitigacoes[src])
-
-        return {"tecnicas": tecnicas, "mapa": mapa_tecnica_mitigacao, "taticas": taticas}
-
+        response = requests.get(MITRE_URL, timeout=60)
+        response.raise_for_status()
     except Exception as e:
-        st.error(f"Erro crítico: {e}")
+        st.error(f"Erro ao carregar MITRE: {e}")
         return None
 
+    bundle = response.json()
+    objects = bundle.get("objects", [])
 
-# --- INTERFACE ---
+    tecnicas = {}
+    mitigacoes = {}
+    atores = {}
+    taticas = {}
+    relacionamentos = []
 
-st.title("🛡️ MITRE ATT&CK - Traduzido")
-st.markdown("Selecione uma técnica para ler a documentação traduzida em tempo real.")
+    for obj in objects:
+        tipo = obj.get("type")
+
+        # -------- TÉCNICAS --------
+        if tipo == "attack-pattern" and not obj.get("revoked", False):
+            mitre_id = next(
+                (r["external_id"] for r in obj.get("external_references", [])
+                 if r.get("source_name") == "mitre-attack"), None
+            )
+            if not mitre_id: continue
+
+            # 🔧 NORMALIZA DATA SOURCES
+            raw_ds = obj.get("x_mitre_data_sources") or []
+            data_sources = []
+            for ds in raw_ds:
+                if isinstance(ds, str): data_sources.append(ds)
+                elif isinstance(ds, dict): 
+                    data_sources.append(f"{ds.get('data_source_name')}: {ds.get('data_component_name')}")
+
+            tecnicas[obj["id"]] = {
+                "id": obj["id"],
+                "mitre_id": mitre_id,
+                "nome": obj.get("name"),
+                "descricao": obj.get("description") or "",
+                "deteccao": obj.get("x_mitre_detection") or "",
+                "plataformas": obj.get("x_mitre_platforms") or [],
+                "data_sources": data_sources,
+                "fases": [f["phase_name"] for f in obj.get("kill_chain_phases", [])]
+            }
+
+        # -------- OUTROS OBJETOS --------
+        elif tipo == "course-of-action":
+            mitigacoes[obj["id"]] = {"nome": obj.get("name"), "descricao": obj.get("description") or ""}
+        elif tipo == "x-mitre-tactic":
+            taticas[obj["x_mitre_shortname"]] = obj.get("name")
+        elif tipo in ["intrusion-set", "malware", "tool"]:
+            atores[obj["id"]] = {"nome": obj.get("name"), "tipo": tipo}
+        elif tipo == "relationship":
+            relacionamentos.append(obj)
+
+    mapa_mitigacao = {}
+    mapa_procedimentos = {}
+
+    for rel in relacionamentos:
+        rtype = rel.get("relationship_type")
+        src = rel.get("source_ref")
+        tgt = rel.get("target_ref")
+        desc = rel.get("description")
+
+        if rtype == "mitigates" and tgt in tecnicas and src in mitigacoes:
+            mapa_mitigacao.setdefault(tgt, []).append(mitigacoes[src])
+
+        if rtype == "uses" and desc and tgt in tecnicas and src in atores:
+            mapa_procedimentos.setdefault(tgt, []).append({
+                "nome": atores[src]["nome"],
+                "tipo": atores[src]["tipo"],
+                "descricao": desc
+            })
+
+    return {"tecnicas": tecnicas, "mitigacoes": mapa_mitigacao, "procedimentos": mapa_procedimentos, "taticas": taticas}
+
+
+# ==============================
+# INTERFACE
+# ==============================
+st.title("🛡️ MITRE ATT&CK - Traduzido & Completo")
+st.markdown("Ferramenta de apoio para análise de TTPs e Threat Hunting.")
 
 dados = carregar_dados_mitre()
 
 if dados:
     tecnicas = dados["tecnicas"]
-    mapa_mitigacao = dados["mapa"]
-    todas_taticas = dados["taticas"]
+    mapa_mitigacao = dados["mitigacoes"]
+    mapa_procedimentos = dados["procedimentos"]
+    taticas = dados["taticas"]
 
-    # --- SIDEBAR ---
+    # -------- SIDEBAR --------
     st.sidebar.header("🔍 Filtros")
-    opcoes_taticas = ["Todas"] + list(todas_taticas.values())
-    nome_tatica = st.sidebar.selectbox("Fase do Ataque:", opcoes_taticas)
+    opcoes = ["Todas"] + list(taticas.values())
+    tatica_escolhida = st.sidebar.selectbox("Fase do Ataque:", opcoes)
 
     slug_tatica = None
-    if nome_tatica != "Todas":
-        slug_tatica = next((k for k, v in todas_taticas.items() if v == nome_tatica), None)
+    if tatica_escolhida != "Todas":
+        slug_tatica = next(k for k, v in taticas.items() if v == tatica_escolhida)
 
     busca = st.sidebar.text_input("Busca (Nome ou ID):").upper()
 
-    # --- FILTRAGEM ---
-    lista_filtrada = []
+    # -------- FILTRAGEM --------
+    lista = []
     for t in tecnicas.values():
-        match_tatica = True if not slug_tatica else (slug_tatica in t["fases_kill_chain"])
-        match_busca = True if not busca else (busca in t["mitre_id"] or busca in t["nome"].upper())
+        if slug_tatica and slug_tatica not in t["fases"]: continue
+        if busca and busca not in t["mitre_id"] and busca not in t["nome"].upper(): continue
+        lista.append(t)
 
-        if match_tatica and match_busca:
-            lista_filtrada.append(t)
+    lista.sort(key=lambda x: x["mitre_id"])
 
-    lista_filtrada.sort(key=lambda x: x["mitre_id"])
-
-    # --- COLUNAS ---
     col_lista, col_detalhes = st.columns([1, 2])
 
     with col_lista:
-        st.subheader(f"Técnicas ({len(lista_filtrada)})")
-        if lista_filtrada:
-            # Lista mostra o nome original (geralmente usamos o nome em inglês no mercado)
-            opcoes = {f"{t['mitre_id']} - {t['nome']}": t['id'] for t in lista_filtrada}
-            escolha = st.radio("Lista:", list(opcoes.keys()), label_visibility="collapsed")
-            id_selecionado = opcoes[escolha]
+        st.subheader(f"Técnicas ({len(lista)})")
+        if lista:
+            op_map = {f"{t['mitre_id']} - {t['nome']}": t["id"] for t in lista}
+            escolha = st.radio("Lista", list(op_map.keys()), label_visibility="collapsed")
+            tecnica_id = op_map[escolha]
         else:
-            st.warning("Nada encontrado.")
-            id_selecionado = None
+            st.warning("Nenhuma técnica encontrada.")
+            tecnica_id = None
 
     with col_detalhes:
-        if id_selecionado:
-            tec = tecnicas[id_selecionado]
+        if tecnica_id:
+            tec = tecnicas[tecnica_id]
 
             st.header(f"{tec['mitre_id']}: {tec['nome']}")
-            st.caption("Traduzindo conteúdo, aguarde um instante...")
+            if tec["plataformas"]:
+                st.caption(f"💻 Plataformas: {', '.join(tec['plataformas'])}")
 
-            # --- TRADUÇÃO EM TEMPO REAL ---
-            with st.spinner('Traduzindo descrição...'):
-                descricao_pt = traduzir_texto(tec["descricao"])
+            # --- ABAS PARA ORGANIZAR (Mantendo a densidade, mas organizado) ---
+            tab_desc, tab_mit, tab_hunt = st.tabs(["📖 Descrição", "🛡️ Mitigações", "🕵️ Laboratório de Hunting"])
 
-            with st.expander("📖 Descrição (Português)", expanded=True):
-                st.markdown(descricao_pt)
-                st.divider()
-                st.caption("Original (Inglês):")
-                st.text(tec["descricao"][:200] + "...")  # Mostra só um pedacinho do original
+            # TAB 1: DESCRIÇÃO
+            with tab_desc:
+                st.markdown("#### Resumo")
+                st.markdown(traduzir_texto(tec["descricao"]))
+                
+                st.markdown("#### 🔥 Exemplos Reais (Procedures)")
+                for p in mapa_procedimentos.get(tec["id"], [])[:5]:
+                    st.markdown(f"**{p['nome']} ({p['tipo']})**: {traduzir_texto(p['descricao'])}")
+                    st.divider()
 
-            st.subheader("🛡️ Mitigações (Defesa)")
-            lista_mit = mapa_mitigacao.get(tec["id"], [])
+            # TAB 2: MITIGAÇÕES (A Parede de Texto que você pediu)
+            with tab_mit:
+                mitigacoes_lista = mapa_mitigacao.get(tec["id"], [])
+                if mitigacoes_lista:
+                    for m in mitigacoes_lista:
+                        st.markdown(f"### 🔹 {traduzir_texto(m['nome'])}")
+                        st.markdown(traduzir_texto(m["descricao"])) # Texto completo visível
+                        st.divider()
+                else:
+                    st.info("Nenhuma mitigação específica listada pelo MITRE.")
 
-            if lista_mit:
-                for m in lista_mit:
-                    # Traduz o nome e a descrição da mitigação
-                    nome_mit_pt = traduzir_texto(m['nome'])
-                    desc_mit_pt = traduzir_texto(m['descricao'])
+            # TAB 3: HUNTING (A NOVA IDEIA)
+            with tab_hunt:
+                st.markdown("#### 🧠 Inteligência de Detecção")
+                st.info("Templates de busca baseados nos Data Sources desta técnica.")
 
-                    st.success(f"**{nome_mit_pt}**")
-                    st.write(desc_mit_pt)
-            else:
-                st.warning("Nenhuma mitigação específica listada.")
+                # Agrega Data Sources (Técnica + Subtécnicas se existirem)
+                fontes = set(tec["data_sources"])
+                
+                # Gerar Dicas
+                dicas = sugerir_hunting(fontes, tec["mitre_id"])
+                
+                if fontes:
+                    st.write("**Fontes de Dados:** " + ", ".join(sorted(fontes)))
+                
+                for dica in dicas:
+                    with st.expander(f"🔎 {dica['titulo']}", expanded=True):
+                        st.code(dica['query'], language="kusto") # KQL syntax highlighting
 
-            st.markdown(f"[Link Oficial](https://attack.mitre.org/techniques/{tec['mitre_id']})")
+                st.markdown("---")
+                if tec["deteccao"]:
+                    st.markdown("**Nota de Detecção Oficial (Traduzida):**")
+                    st.write(traduzir_texto(tec["deteccao"]))
+
+            st.markdown(f"[🔗 Link Oficial no MITRE](https://attack.mitre.org/techniques/{tec['mitre_id']})")
